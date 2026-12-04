@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { extractErrorMessage } from "../api/client";
 import { firmwareApi, type PushDefaults } from "../api/resources";
+import { interfaceLabel, preferredAddress, rememberInterface } from "../utils/preferredInterface";
 import type {
   Credential,
   Device,
@@ -53,7 +54,7 @@ export function StartFirmwarePushModal({ image, devices, deviceTypes, credential
         ]);
         if (cancelled) return;
         setInterfaces(ifaces);
-        if (ifaces.length > 0) setServerHost((prev) => prev || ifaces[0].address);
+        setServerHost((prev) => prev || preferredAddress(ifaces));
         setDefaults(pushDefaults);
       } catch (err) {
         if (!cancelled) setInterfacesError(extractErrorMessage(err));
@@ -244,11 +245,17 @@ export function StartFirmwarePushModal({ image, devices, deviceTypes, credential
           <label style={{ marginTop: 14 }}>
             Network interface (which address of this machine devices should use to reach it)
             {interfacesError && <span className="field-hint">{interfacesError}</span>}
-            <select value={serverHost} onChange={(e) => setServerHost(e.target.value)}>
+            <select
+              value={serverHost}
+              onChange={(e) => {
+                setServerHost(e.target.value);
+                rememberInterface(interfaces.find((i) => i.address === e.target.value));
+              }}
+            >
               {interfaces.length === 0 && <option value="">No interfaces detected</option>}
               {interfaces.map((i) => (
                 <option key={`${i.name}-${i.address}`} value={i.address}>
-                  {i.name} — {i.address}
+                  {interfaceLabel(i)}
                 </option>
               ))}
             </select>

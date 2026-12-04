@@ -20,6 +20,7 @@ class FirmwareImageOut(BaseModel):
 class NetworkInterfaceOut(BaseModel):
     name: str
     address: str
+    vpn: bool = False
 
 
 class FirmwareJobCreate(BaseModel):

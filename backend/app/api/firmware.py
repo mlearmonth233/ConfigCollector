@@ -62,7 +62,7 @@ async def get_network_interfaces(user: User = Depends(get_current_user)) -> list
     """This machine's own IPv4 addresses (the one running this backend, not
     any managed device) - see services/network_interfaces.py for why this
     has to be a per-job pick rather than one fixed setting."""
-    return [NetworkInterfaceOut(name=i.name, address=i.address) for i in list_network_interfaces()]
+    return [NetworkInterfaceOut(name=i.name, address=i.address, vpn=i.vpn) for i in list_network_interfaces()]
 
 
 @router.get("/push-defaults", response_model=PushDefaultsOut)

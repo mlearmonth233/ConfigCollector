@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { extractErrorMessage } from "../api/client";
 import { firmwareApi } from "../api/resources";
 import type { FirmwareImage, NetworkInterface, ScpServeStatus } from "../api/types";
+import { interfaceLabel, preferredAddress, rememberInterface } from "../utils/preferredInterface";
 
 interface Props {
   images: FirmwareImage[];
@@ -67,16 +68,20 @@ export function ScpServerPanel({ images, enabled, onChanged }: Props) {
     }
   }, []);
 
+  const loadInterfaces = useCallback(async () => {
+    try {
+      const { data } = await firmwareApi.listNetworkInterfaces();
+      setInterfaces(data);
+      setHost((prev) => (data.some((i) => i.address === prev) ? prev : preferredAddress(data)));
+    } catch (err) {
+      setError(extractErrorMessage(err));
+    }
+  }, []);
+
   useEffect(() => {
     void load();
-    firmwareApi
-      .listNetworkInterfaces()
-      .then(({ data }) => {
-        setInterfaces(data);
-        if (data.length > 0) setHost((prev) => prev || data[0].address);
-      })
-      .catch((err) => setError(extractErrorMessage(err)));
-  }, [load]);
+    void loadInterfaces();
+  }, [load, loadInterfaces]);
 
   // While running: refresh the activity log and countdown.
   useEffect(() => {
@@ -216,14 +221,25 @@ export function ScpServerPanel({ images, enabled, onChanged }: Props) {
           <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginTop: 12 }}>
             <label>
               Interface
-              <select value={host} onChange={(e) => setHost(e.target.value)}>
-                {interfaces.length === 0 && <option value="">No interfaces detected</option>}
-                {interfaces.map((i) => (
-                  <option key={`${i.name}-${i.address}`} value={i.address}>
-                    {i.name} — {i.address}
-                  </option>
-                ))}
-              </select>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <select
+                  value={host}
+                  onChange={(e) => {
+                    setHost(e.target.value);
+                    rememberInterface(interfaces.find((i) => i.address === e.target.value));
+                  }}
+                >
+                  {interfaces.length === 0 && <option value="">No interfaces detected</option>}
+                  {interfaces.map((i) => (
+                    <option key={`${i.name}-${i.address}`} value={i.address}>
+                      {interfaceLabel(i)}
+                    </option>
+                  ))}
+                </select>
+                <button type="button" className="link-button" onClick={() => void loadInterfaces()} title="Re-scan, e.g. after connecting the VPN">
+                  Refresh
+                </button>
+              </div>
             </label>
             <label style={{ width: 110 }}>
               Port
@@ -242,7 +258,8 @@ export function ScpServerPanel({ images, enabled, onChanged }: Props) {
           </div>
           <p className="field-hint">
             Port 22 keeps the device command simple. If something else is using it (or Packrat isn't running as
-            administrator), use 2222.
+            administrator), use 2222. Using your VPN address? Devices reach you through the VPN, so it has to allow
+            inbound connections to your VPN IP, and Windows Firewall must allow this port on the VPN adapter.
           </p>
           <button
             onClick={start}

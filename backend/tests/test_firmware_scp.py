@@ -413,3 +413,23 @@ async def test_scp_push_job_rejects_unsupported_types_and_bad_destination(client
         "/api/firmware/jobs", headers=_auth(token), json={**job, "protocol": "scp", "device_ids": [sw.json()["id"]]}
     )
     assert resp.status_code == 400 and "network interfaces" in resp.json()["detail"]
+
+
+async def test_vpn_adapters_flagged_and_listed_first(monkeypatch):
+    import socket as _socket
+    from collections import namedtuple
+
+    from app.services import network_interfaces as ni
+
+    Addr = namedtuple("Addr", "family address")
+    monkeypatch.setattr(
+        ni.psutil,
+        "net_if_addrs",
+        lambda: {
+            "Wi-Fi": [Addr(_socket.AF_INET, "192.168.1.20")],
+            "Cisco Secure Client Connection": [Addr(_socket.AF_INET, "10.44.3.17")],
+            "Loopback": [Addr(_socket.AF_INET, "127.0.0.1")],
+        },
+    )
+    result = ni.list_network_interfaces()
+    assert [(i.address, i.vpn) for i in result] == [("10.44.3.17", True), ("192.168.1.20", False)]

@@ -213,6 +213,7 @@ export interface FirmwareImage {
 export interface NetworkInterface {
   name: string;
   address: string;
+  vpn?: boolean;
 }
 
 export interface FirmwareJobItem {
