@@ -81,6 +81,9 @@ async def lifespan(app: FastAPI):
     log.info("API ready")
     yield
     log.info("API shutting down")
+    from app.services.scp_serve import scp_serve_manager  # noqa: PLC0415
+
+    await scp_serve_manager.stop("the application is shutting down")
 
 
 app = FastAPI(title="Packrat", version="0.1.0", lifespan=lifespan)

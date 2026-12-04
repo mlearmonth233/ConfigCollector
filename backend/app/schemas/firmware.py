@@ -31,7 +31,8 @@ class FirmwareJobCreate(BaseModel):
     # /api/firmware/network-interfaces and services/network_interfaces.py) -
     # a per-job choice, not a fixed setting, since a multi-homed host may
     # only be reachable from a given device on one of its addresses.
-    server_host: str
+    # Not used by SCP_PUSH (nothing on this machine is served).
+    server_host: str = ""
     # Per-device_type copy command template to run over SSH - the command
     # that makes the device pull the image from this app's transfer server
     # onto its own storage, and nothing more (no install/reload: this is a
@@ -42,6 +43,10 @@ class FirmwareJobCreate(BaseModel):
     # or the pieces it's built from - "{protocol}", "{host}", "{port}",
     # "{filename}".
     commands_by_device_type: dict[str, str] = {}
+    # SCP_PUSH only: per-device_type destination filesystem on the device
+    # (e.g. "bootflash:"). Types left out use services/firmware_push.py's
+    # DIRECT_PUSH_DESTINATIONS default for their Netmiko driver.
+    destination_by_device_type: dict[str, str] = {}
     credential_otps: dict[str, str] | None = None
 
 
@@ -51,6 +56,9 @@ class PushDefaultsOut(BaseModel):
     # needs no typing while still leaving every command editable.
     commands_by_device_type: dict[str, str]
     placeholders: list[str]
+    # SCP_PUSH: device_type -> default destination filesystem, for the
+    # types direct push supports.
+    direct_destinations_by_device_type: dict[str, str] = {}
 
 
 class FirmwareJobItemOut(BaseModel):
@@ -82,3 +90,38 @@ class FirmwareJobOut(BaseModel):
 
 class FirmwareJobDetailOut(FirmwareJobOut):
     items: list[FirmwareJobItemOut]
+
+
+class ScpServeStart(BaseModel):
+    image_ids: list[UUID]
+    # One of this machine's own interface addresses (GET
+    # /api/firmware/network-interfaces) - the server binds to it alone.
+    host: str
+    port: int | None = None
+    duration_minutes: int = 60
+
+
+class ScpServeFileOut(BaseModel):
+    image_id: UUID
+    name: str
+    size_bytes: int
+    url: str
+
+
+class ScpServeEventOut(BaseModel):
+    at: datetime
+    message: str
+
+
+class ScpServeStatusOut(BaseModel):
+    active: bool
+    host: str | None = None
+    port: int | None = None
+    username: str | None = None
+    password: str | None = None
+    started_by: str | None = None
+    started_at: datetime | None = None
+    expires_at: datetime | None = None
+    files: list[ScpServeFileOut] = []
+    events: list[ScpServeEventOut] = []
+    default_port: int

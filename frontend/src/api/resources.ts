@@ -30,6 +30,7 @@ import type {
   MfaMode,
   NeighborGapCheck,
   NetworkInterface,
+  ScpServeStatus,
   OrganizationSettings,
   PingMonitorSettings,
   PingOverview,
@@ -198,16 +199,28 @@ export interface FirmwareJobCreatePayload {
   firmware_image_id: string;
   device_ids: string[];
   protocol: TransferProtocol;
-  server_host: string;
+  // Not used by "scp_push" (nothing on this machine is served).
+  server_host?: string;
   // Optional per type - anything left out falls back to the server's
   // built-in copy command for that device type (see getPushDefaults).
   commands_by_device_type?: Record<string, string>;
+  // "scp_push" only: destination filesystem per type (e.g. "bootflash:").
+  destination_by_device_type?: Record<string, string>;
   credential_otps?: Record<string, string>;
 }
 
 export interface PushDefaults {
   commands_by_device_type: Record<string, string>;
   placeholders: string[];
+  // Device types direct SCP push supports -> default destination.
+  direct_destinations_by_device_type: Record<string, string>;
+}
+
+export interface ScpServeStartPayload {
+  image_ids: string[];
+  host: string;
+  port?: number;
+  duration_minutes: number;
 }
 
 export const dnsCheckApi = {
@@ -239,6 +252,9 @@ export const firmwareApi = {
   getJob: (id: string) => apiClient.get<FirmwareJobDetail>(`/api/firmware/jobs/${id}`),
   cancelJob: (id: string) => apiClient.post<FirmwareJobDetail>(`/api/firmware/jobs/${id}/cancel`),
   forceStopJob: (id: string) => apiClient.post<FirmwareJobDetail>(`/api/firmware/jobs/${id}/force-stop`),
+  getServe: () => apiClient.get<ScpServeStatus>("/api/firmware/serve"),
+  startServe: (payload: ScpServeStartPayload) => apiClient.post<ScpServeStatus>("/api/firmware/serve", payload),
+  stopServe: () => apiClient.delete<ScpServeStatus>("/api/firmware/serve"),
 };
 
 export interface SnmpProfilePayload {

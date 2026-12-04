@@ -187,6 +187,73 @@ async def _serve_ftp(file_path: Path, host: str):
 # ---------------------------------------------------------------------------
 
 
+_WRITE_PFLAGS = asyncssh.constants.FXF_WRITE | asyncssh.constants.FXF_APPEND | asyncssh.constants.FXF_CREAT | asyncssh.constants.FXF_TRUNC
+_WRITE_ACCESS = asyncssh.constants.ACE4_WRITE_DATA | asyncssh.constants.ACE4_APPEND_DATA
+
+
+def _read_only() -> asyncssh.SFTPError:
+    return asyncssh.SFTPError(asyncssh.constants.FX_PERMISSION_DENIED, "Read-only server")
+
+
+class ReadOnlySFTPServer(asyncssh.SFTPServer):
+    """SFTP (and, via allow_scp, SCP) server rooted at one directory that
+    only ever *serves* files: any open for writing, and every call that
+    would change the directory (remove, rename, mkdir, setstat, links),
+    is refused - so a device, or anything else that reaches the port, can
+    download the image but never upload, replace or delete anything.
+    `on_open` (optional) is told the path of every file opened for read."""
+
+    def __init__(self, chan, *, root: str, on_open=None):
+        super().__init__(chan, chroot=root)
+        self._on_open = on_open
+
+    def _opened(self, path: bytes) -> None:
+        if self._on_open is not None:
+            self._on_open(path.decode("utf-8", "replace").lstrip("/"))
+
+    def open(self, path, pflags, attrs):
+        if pflags & _WRITE_PFLAGS:
+            raise _read_only()
+        self._opened(path)
+        return super().open(path, pflags, attrs)
+
+    def open56(self, path, desired_access, flags, attrs):
+        if desired_access & _WRITE_ACCESS:
+            raise _read_only()
+        self._opened(path)
+        return super().open56(path, desired_access, flags, attrs)
+
+    def write(self, file_obj, offset, data):
+        raise _read_only()
+
+    def setstat(self, path, attrs):
+        raise _read_only()
+
+    def fsetstat(self, file_obj, attrs):
+        raise _read_only()
+
+    def remove(self, path):
+        raise _read_only()
+
+    def mkdir(self, path, attrs):
+        raise _read_only()
+
+    def rmdir(self, path):
+        raise _read_only()
+
+    def rename(self, oldpath, newpath):
+        raise _read_only()
+
+    def posix_rename(self, oldpath, newpath):
+        raise _read_only()
+
+    def symlink(self, oldpath, newpath):
+        raise _read_only()
+
+    def link(self, oldpath, newpath):
+        raise _read_only()
+
+
 class _OpenServer(asyncssh.SSHServer):
     def begin_auth(self, username: str) -> bool:
         return False  # no authentication required for any username
@@ -202,7 +269,7 @@ async def _serve_scp(file_path: Path, host: str):
             host=host,
             port=settings.firmware_scp_port,
             server_host_keys=[host_key],
-            sftp_factory=lambda conn: asyncssh.SFTPServer(conn, chroot=str(serve_dir)),
+            sftp_factory=lambda chan: ReadOnlySFTPServer(chan, root=str(serve_dir)),
             allow_scp=True,
         )
         try:

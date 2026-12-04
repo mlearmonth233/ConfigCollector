@@ -22,9 +22,10 @@ interface Props {
 }
 
 const PROTOCOLS: { value: TransferProtocol; label: string }[] = [
-  { value: "tftp", label: "TFTP" },
-  { value: "ftp", label: "FTP" },
-  { value: "scp", label: "SCP" },
+  { value: "scp_push", label: "SCP to device - Packrat copies it over the SSH session (Cisco IOS / IOS-XE / NX-OS)" },
+  { value: "scp", label: "SCP - device pulls from this machine" },
+  { value: "ftp", label: "FTP - device pulls from this machine" },
+  { value: "tftp", label: "TFTP - device pulls from this machine" },
 ];
 
 export function StartFirmwarePushModal({ image, devices, deviceTypes, credentials, onClose, onStarted }: Props) {
@@ -35,7 +36,8 @@ export function StartFirmwarePushModal({ image, devices, deviceTypes, credential
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const selectedDevices = useMemo(() => devices.filter((d) => selectedIds.has(d.id)), [devices, selectedIds]);
 
-  const [protocol, setProtocol] = useState<TransferProtocol>("tftp");
+  const [protocol, setProtocol] = useState<TransferProtocol>("scp_push");
+  const isDirect = protocol === "scp_push";
   const [interfaces, setInterfaces] = useState<NetworkInterface[]>([]);
   const [serverHost, setServerHost] = useState("");
   const [interfacesError, setInterfacesError] = useState<string | null>(null);
@@ -89,6 +91,27 @@ export function StartFirmwarePushModal({ image, devices, deviceTypes, credential
     });
   }, [defaults, typesPresent]);
 
+  const [destinationsByType, setDestinationsByType] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (!defaults) return;
+    setDestinationsByType((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const { key } of typesPresent) {
+        const d = defaults.direct_destinations_by_device_type[key];
+        if (next[key] === undefined && d !== undefined) {
+          next[key] = d;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [defaults, typesPresent]);
+  const unsupportedForDirect = useMemo(
+    () => (defaults ? typesPresent.filter(({ key }) => defaults.direct_destinations_by_device_type[key] === undefined) : []),
+    [defaults, typesPresent]
+  );
+
   const credentialsNeedingOtp = useMemo(() => {
     const ids = new Set<string>();
     for (const d of selectedDevices) {
@@ -119,11 +142,18 @@ export function StartFirmwarePushModal({ image, devices, deviceTypes, credential
       setError("Select at least one device.");
       return;
     }
-    if (!serverHost.trim()) {
+    if (isDirect && unsupportedForDirect.length > 0) {
+      setError(
+        "SCP to device only works with Cisco IOS, IOS-XE and NX-OS. Pick a 'device pulls' protocol for: " +
+          unsupportedForDirect.map(({ key, spec }) => spec?.label ?? key).join(", ")
+      );
+      return;
+    }
+    if (!isDirect && !serverHost.trim()) {
       setError("Pick which network interface devices should use to reach this app.");
       return;
     }
-    const missingCommands = typesPresent.filter(({ key }) => !commandsByType[key]?.trim());
+    const missingCommands = isDirect ? [] : typesPresent.filter(({ key }) => !commandsByType[key]?.trim());
     if (missingCommands.length > 0) {
       setError(
         "A copy command is needed for: " +
@@ -139,8 +169,9 @@ export function StartFirmwarePushModal({ image, devices, deviceTypes, credential
         firmware_image_id: image.id,
         device_ids: selectedDevices.map((d) => d.id),
         protocol,
-        server_host: serverHost,
-        commands_by_device_type: commandsByType,
+        ...(isDirect
+          ? { destination_by_device_type: destinationsByType }
+          : { server_host: serverHost, commands_by_device_type: commandsByType }),
         credential_otps: otps,
       });
       onStarted(data);
@@ -166,9 +197,24 @@ export function StartFirmwarePushModal({ image, devices, deviceTypes, credential
           <p className="page-subtitle" style={{ marginTop: 0 }}>
             This copies the image file onto each device's storage (flash:/bootflash:) and stops there -
             nothing is installed, no boot variable is changed, and nothing reloads. Devices are handled
-            one at a time: each pulls the file from this app's own transfer server over the protocol
-            you pick, and the copy's interactive prompts (destination filename, overwrite, "erase flash
-            before copying?") are answered for you - erase is always declined.
+            one at a time.
+          </p>
+          <p className="page-subtitle">
+            {isDirect ? (
+              <>
+                <strong>SCP to device:</strong> Packrat logs in and writes the image straight onto the device
+                over SCP, checks there's room first, skips it if an identical copy is already there, and
+                verifies the device's MD5 of the copy afterwards. No server on this machine and no inbound
+                firewall rules. The device needs its SCP server on (<code>ip scp server enable</code> on
+                IOS/IOS-XE, <code>feature scp-server</code> on NX-OS) and a privilege-15 login.
+              </>
+            ) : (
+              <>
+                <strong>Device pulls:</strong> each device copies the file from a temporary transfer server
+                on this machine, and the copy's prompts (destination filename, overwrite, "erase flash before
+                copying?") are answered for you - erase is always declined.
+              </>
+            )}
           </p>
 
           <h3>Devices</h3>
@@ -194,6 +240,7 @@ export function StartFirmwarePushModal({ image, devices, deviceTypes, credential
             </select>
           </label>
 
+          {!isDirect && (
           <label style={{ marginTop: 14 }}>
             Network interface (which address of this machine devices should use to reach it)
             {interfacesError && <span className="field-hint">{interfacesError}</span>}
@@ -206,8 +253,34 @@ export function StartFirmwarePushModal({ image, devices, deviceTypes, credential
               ))}
             </select>
           </label>
+          )}
 
-          {typesPresent.length > 0 && (
+          {isDirect && typesPresent.length > 0 && (
+            <>
+              <h3 style={{ marginTop: 20 }}>Destination, per device type</h3>
+              {unsupportedForDirect.length > 0 && (
+                <div className="error-banner">
+                  Not supported for SCP to device:{" "}
+                  {unsupportedForDirect.map(({ key, spec }) => spec?.label ?? key).join(", ")} - deselect them or
+                  use a "device pulls" protocol.
+                </div>
+              )}
+              {typesPresent
+                .filter(({ key }) => defaults?.direct_destinations_by_device_type[key] !== undefined)
+                .map(({ key, count, spec }) => (
+                  <label key={key} style={{ marginBottom: 14 }}>
+                    {spec?.label ?? key} · {count} device{count === 1 ? "" : "s"}
+                    <input
+                      value={destinationsByType[key] ?? ""}
+                      onChange={(e) => setDestinationsByType((prev) => ({ ...prev, [key]: e.target.value }))}
+                      placeholder="e.g. bootflash:"
+                    />
+                  </label>
+                ))}
+            </>
+          )}
+
+          {!isDirect && typesPresent.length > 0 && (
             <>
               <h3 style={{ marginTop: 20 }}>Copy command, per device type</h3>
               <p className="field-hint" style={{ marginTop: 0 }}>

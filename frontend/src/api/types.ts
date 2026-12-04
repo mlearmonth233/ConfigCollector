@@ -200,7 +200,7 @@ export interface OrganizationSettings {
   snapshot_retention_days: number | null;
 }
 
-export type TransferProtocol = "tftp" | "ftp" | "scp";
+export type TransferProtocol = "tftp" | "ftp" | "scp" | "scp_push";
 
 export interface FirmwareImage {
   id: string;
@@ -663,4 +663,25 @@ export interface Licence {
   user_count: number;
   max_retention_days: number | null;
   has_key: boolean;
+}
+
+export interface ScpServeFile {
+  image_id: string;
+  name: string;
+  size_bytes: number;
+  url: string;
+}
+
+export interface ScpServeStatus {
+  active: boolean;
+  host: string | null;
+  port: number | null;
+  username: string | null;
+  password: string | null;
+  started_by: string | null;
+  started_at: string | null;
+  expires_at: string | null;
+  files: ScpServeFile[];
+  events: { at: string; message: string }[];
+  default_port: number;
 }

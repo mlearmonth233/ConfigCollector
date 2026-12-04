@@ -123,6 +123,11 @@ class Settings(BaseSettings):
     firmware_tftp_port: int = 69
     firmware_ftp_port: int = 21
     firmware_scp_port: int = 2222
+    # SCP server mode (services/scp_serve.py) - the default port offered
+    # when starting one. 22 means devices need no port in the scp:// URL,
+    # which every IOS version accepts; it needs a free port 22 (and on
+    # Linux/macOS, root), so the UI lets the user pick another per start.
+    firmware_scp_serve_port: int = 22
     # How long a push job's transfer server stays up waiting for a target
     # device to finish pulling the file (and how long the device's copy
     # command is given to return to its prompt), before it's torn down

@@ -4,9 +4,11 @@ import { Link, useNavigate } from "react-router-dom";
 import { extractErrorMessage } from "../api/client";
 import { credentialsApi, devicesApi, deviceTypesApi, firmwareApi } from "../api/resources";
 import type { Credential, Device, DeviceType, FirmwareImage, FirmwareJob } from "../api/types";
+import { ScpServerPanel } from "../components/ScpServerPanel";
 import { StartFirmwarePushModal } from "../components/StartFirmwarePushModal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useLicence } from "../context/LicenceContext";
+import { protocolLabel } from "../utils/protocolLabel";
 import { UpgradeNotice } from "../components/UpgradeNotice";
 
 function formatSize(bytes: number): string {
@@ -89,9 +91,9 @@ export function Firmware() {
       <h1>Firmware</h1>
       <UpgradeNotice feature="firmware_push">Images can be uploaded and kept here; pushing them to devices needs a licence key.</UpgradeNotice>
       <p className="page-subtitle">
-        Upload an image once, then push the file onto devices' storage over TFTP, FTP, or SCP. A push
-        only copies the file - nothing is installed or reloaded, so the upgrade itself stays in your
-        hands.
+        Upload an image once, then either push it onto devices' storage (Packrat copies it over SCP, or the
+        device pulls it over SCP, FTP or TFTP), or start the SCP server and copy it by hand at the device CLI.
+        Nothing is installed or reloaded - the upgrade itself stays in your hands.
       </p>
       {error && <div className="error-banner">{error}</div>}
 
@@ -156,6 +158,8 @@ export function Firmware() {
         </table>
       )}
 
+      <ScpServerPanel images={images} enabled={hasFeature("firmware_push")} />
+
       <h2 style={{ marginTop: 32 }}>Push jobs</h2>
       <table className="data-table">
         <thead>
@@ -171,7 +175,7 @@ export function Firmware() {
           {jobs.map((j) => (
             <tr key={j.id}>
               <td>{new Date(j.created_at).toLocaleString()}</td>
-              <td>{j.protocol.toUpperCase()}</td>
+              <td>{protocolLabel(j.protocol)}</td>
               <td>
                 <StatusBadge status={j.status} />
               </td>

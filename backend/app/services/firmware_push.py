@@ -15,14 +15,20 @@ channel, answer whichever question is currently pending
 (respond_to_copy_prompt), repeat until the device's prompt comes back.
 """
 
+import hashlib
+import os
 import re
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
+
+import paramiko
 
 from app.config import get_settings
+from app.models.credential import MfaMode
 from app.models.firmware import TransferProtocol
 from app.services.collector import CollectionCancelled, CommandExecutionError, open_device_session
-from app.services.device_types import DeviceTypeSpec, parse_command_list
+from app.services.device_types import DeviceTypeSpec, get_device_type_spec, parse_command_list
 
 settings = get_settings()
 
@@ -298,3 +304,283 @@ def push_file(
             )
         _emit("\nFile push complete - the image is on the device's storage. Nothing was installed or reloaded.\n")
     return "\n".join(transcripts)
+
+
+# --- Direct SCP push (TransferProtocol.SCP_PUSH) -----------------------------
+#
+# The reverse of everything above: rather than tell the device to pull the
+# image from a server on this machine, this app writes the image onto the
+# device itself with SCP, over the SSH session it already logged in with.
+# No transfer server, no interface to pick, and no inbound connection to
+# this machine for a firewall (or Windows Defender) to block. The device's
+# own SCP server has to be on - "ip scp server enable" on IOS/IOS-XE,
+# "feature scp-server" on NX-OS - and IOS only allows it for a privilege-15
+# login. Same "copy only" rule as a pull: nothing is installed or reloaded.
+#
+# Order per device: check the destination has room (or already holds an
+# identical copy, in which case nothing is sent), SCP the file, then have
+# the device MD5 the copy it wrote and compare it with the local file.
+
+# Default destination filesystem per Netmiko driver - keyed by driver rather
+# than device type so a custom device type built on one of these drivers
+# gets the same default as the built-in type.
+DIRECT_PUSH_DESTINATIONS: dict[str, str] = {
+    "cisco_ios": "flash:",
+    "cisco_xe": "bootflash:",
+    "cisco_nxos": "bootflash:",
+}
+
+# A destination is sent to the device's CLI ("dir", "verify /md5") and its
+# SCP server, so only a plain "filesystem:" or "filesystem:dir/" form is
+# accepted - nothing that could smuggle a second command onto the line.
+_DESTINATION_RE = re.compile(r"^[A-Za-z0-9_-]+:[A-Za-z0-9_./-]*$")
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
+_BYTES_FREE_RE = re.compile(r"(\d+)\s+bytes\s+free", re.IGNORECASE)
+_MD5_RE = re.compile(r"\b([0-9a-fA-F]{32})\b")
+
+
+def validate_destination(destination: str) -> str:
+    destination = destination.strip()
+    if not _DESTINATION_RE.match(destination):
+        raise ValueError(
+            f"'{destination}' isn't a valid destination - use a device filesystem such as flash: or bootflash:"
+        )
+    return destination
+
+
+def direct_push_filename(filename: str) -> str:
+    """The name the image is written under on the device - the uploaded
+    name with anything a device filesystem (or its CLI) would choke on
+    collapsed to "_"."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.+-]+", "_", filename).strip("_.") or "firmware.bin"
+    assert _SAFE_FILENAME_RE.match(cleaned)
+    return cleaned
+
+
+def remote_file_path(destination: str, filename: str) -> str:
+    destination = validate_destination(destination)
+    if destination.endswith((":", "/")):
+        return f"{destination}{filename}"
+    return f"{destination}/{filename}"
+
+
+def parse_bytes_free(dir_output: str) -> int | None:
+    """Free space from a "dir <filesystem>" listing - IOS prints
+    "(N bytes free)", NX-OS "N bytes free". None if it isn't there."""
+    match = _BYTES_FREE_RE.search(dir_output)
+    return int(match.group(1)) if match else None
+
+
+def parse_md5(output: str) -> str | None:
+    """The MD5 a device printed - the last 32-hex-digit token, since IOS's
+    "verify /md5 (flash:x.bin) = <hash>" names the file first."""
+    matches = _MD5_RE.findall(output)
+    return matches[-1].lower() if matches else None
+
+
+def md5_command(driver: str, remote_path: str) -> str:
+    if driver == "cisco_nxos":
+        return f"show file {remote_path} md5sum"
+    return f"verify /md5 {remote_path}"
+
+
+def local_md5(path) -> str:
+    digest = hashlib.md5()  # noqa: S324 - comparing with the device's own MD5, not for security
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _filesystem_of(destination: str) -> str:
+    return destination.split(":", 1)[0] + ":"
+
+
+class _ProgressReporter:
+    """SCP progress callback that reports every 10% rather than per block."""
+
+    def __init__(self, emit: Callable[[str], None]):
+        self._emit = emit
+        self._next_pct = 10
+
+    def __call__(self, _filename, size: int, sent: int) -> None:
+        if not size:
+            return
+        pct = int(sent * 100 / size)
+        if pct >= self._next_pct:
+            self._emit(f"  {pct}% ({sent // (1024 * 1024)} of {size // (1024 * 1024)} MB)\n")
+            while self._next_pct <= pct:
+                self._next_pct += 10
+
+
+@contextmanager
+def _scp_client(conn, *, mfa_mode: str, emit: Callable[[str], None], socket_timeout: float, progress):
+    """An SCPClient on the session's own SSH connection where the device
+    allows a second channel on it - so the transfer needs no second login,
+    and with it no second MFA approval or passcode. Devices that refuse a
+    second channel get a separate SSH connection with the same credentials
+    (what Netmiko itself always does)."""
+    from scp import SCPClient  # noqa: PLC0415 - netmiko dependency
+
+    transport = conn.remote_conn.get_transport() if getattr(conn, "remote_conn", None) else None
+    extra_client = None
+    try:
+        probe = transport.open_session() if transport is not None and transport.is_active() else None
+        if probe is None:
+            raise paramiko.SSHException("no active SSH transport")
+        probe.close()
+    except (paramiko.SSHException, EOFError, OSError):
+        if mfa_mode == MfaMode.PASSCODE.value:
+            raise FirmwarePushError(
+                "The device won't open a file-transfer channel on the existing SSH session, and a second login "
+                "isn't possible with a one-time passcode. Use an SCP (device pulls) job for this device instead."
+            )
+        note = " - approve the second MFA prompt" if mfa_mode == MfaMode.PUSH.value else ""
+        emit(f"Device doesn't allow a second channel on this session; opening a separate SSH connection for SCP{note}...\n")
+        extra_client = conn._build_ssh_client()
+        extra_client.connect(**conn._connect_params_dict())
+        transport = extra_client.get_transport()
+    client = SCPClient(transport, socket_timeout=socket_timeout, progress=progress)
+    try:
+        yield client
+    finally:
+        client.close()
+        if extra_client is not None:
+            extra_client.close()
+
+
+def scp_put_and_verify(
+    conn,
+    *,
+    local_path,
+    filename: str,
+    destination: str,
+    driver: str,
+    mfa_mode: str = "none",
+    timeout_seconds: float,
+    on_output: Callable[[str], None] | None = None,
+) -> str:
+    """Writes `local_path` onto the device at destination+filename over
+    SCP and verifies the device's MD5 of its copy. Skips the transfer if an
+    identical copy is already there. Returns the verified MD5."""
+
+    def _emit(text: str) -> None:
+        if on_output is not None:
+            on_output(text)
+
+    remote_path = remote_file_path(destination, filename)
+    size = os.path.getsize(local_path)
+
+    _emit("Calculating local MD5...\n")
+    expected = local_md5(local_path)
+    _emit(f"  {expected}\n")
+
+    dir_cmd = f"dir {_filesystem_of(destination)}"
+    _emit(f"\n$ {dir_cmd}\n")
+    listing = conn.send_command(dir_cmd, read_timeout=120)
+    if filename in listing:
+        _emit(f"{filename} already exists - checking whether it's identical...\n")
+        existing = parse_md5(conn.send_command(md5_command(driver, remote_path), read_timeout=timeout_seconds))
+        if existing == expected:
+            _emit(f"Identical copy already on {remote_path} (MD5 {expected}) - nothing to send.\n")
+            return expected
+        _emit("Different file with the same name - it will be overwritten.\n")
+    else:
+        free = parse_bytes_free(listing)
+        if free is not None:
+            _emit(f"{free // (1024 * 1024)} MB free, image is {size // (1024 * 1024)} MB.\n")
+            if free < size:
+                raise FirmwarePushError(
+                    f"Not enough space on {_filesystem_of(destination)}: {free:,} bytes free, image needs {size:,}. "
+                    "Clear old images (e.g. 'install remove inactive' on IOS-XE) and retry."
+                )
+
+    _emit(f"\nCopying {filename} to {remote_path} over SCP...\n")
+    try:
+        with _scp_client(
+            conn, mfa_mode=mfa_mode, emit=_emit, socket_timeout=60.0, progress=_ProgressReporter(_emit)
+        ) as client:
+            client.put(str(local_path), remote_path=remote_path)
+    except FirmwarePushError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - scp/paramiko raise a variety of types
+        raise FirmwarePushError(
+            f"SCP transfer to the device failed: {exc}. Check the device's SCP server is enabled "
+            "('ip scp server enable' on IOS/IOS-XE, 'feature scp-server' on NX-OS) and that the login is privilege 15."
+        ) from exc
+
+    verify_cmd = md5_command(driver, remote_path)
+    _emit(f"\n$ {verify_cmd}\n")
+    output = conn.send_command(verify_cmd, read_timeout=timeout_seconds)
+    _emit(output.strip() + "\n")
+    actual = parse_md5(output)
+    if actual is None:
+        raise FirmwarePushError(f"Copied, but couldn't read the device's MD5 from '{verify_cmd}' - verify it manually.")
+    if actual != expected:
+        raise FirmwarePushError(
+            f"MD5 mismatch after copy: device has {actual}, expected {expected}. Delete {remote_path} and retry."
+        )
+    _emit(f"MD5 verified ({actual}).\n")
+    return actual
+
+
+def push_file_direct(
+    *,
+    host: str,
+    port: int,
+    device_type: str,
+    username: str,
+    password: str,
+    secret: str | None,
+    auth_timeout: int,
+    local_path,
+    filename: str,
+    destination: str,
+    mfa_mode: str = "none",
+    otp: str | None = None,
+    otp_delimiter: str = ",",
+    on_authenticated: Callable[[], None] | None = None,
+    on_output: Callable[[str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    timeout_seconds: float | None = None,
+    spec: DeviceTypeSpec | None = None,
+) -> str:
+    """Logs in (same auth/enable/error handling as collection) and SCPs
+    the image onto the device - see scp_put_and_verify."""
+    if spec is None:
+        spec = get_device_type_spec(device_type)
+    if spec.netmiko_driver not in DIRECT_PUSH_DESTINATIONS:
+        raise FirmwarePushError(
+            f"Direct SCP push isn't supported for {spec.label} - use an SCP, FTP or TFTP (device pulls) job instead."
+        )
+    per_command_timeout = timeout_seconds if timeout_seconds is not None else settings.firmware_transfer_timeout_seconds
+    with open_device_session(
+        host=host,
+        port=port,
+        device_type=device_type,
+        username=username,
+        password=password,
+        secret=secret,
+        auth_timeout=auth_timeout,
+        mfa_mode=mfa_mode,
+        otp=otp,
+        otp_delimiter=otp_delimiter,
+        on_authenticated=on_authenticated,
+        on_output=on_output,
+        spec=spec,
+    ) as conn:
+        if should_cancel is not None and should_cancel():
+            raise CollectionCancelled(f"File push to {host}:{port} was cancelled")
+        md5 = scp_put_and_verify(
+            conn,
+            local_path=local_path,
+            filename=filename,
+            destination=destination,
+            driver=spec.netmiko_driver,
+            mfa_mode=mfa_mode,
+            timeout_seconds=per_command_timeout,
+            on_output=on_output,
+        )
+        if on_output is not None:
+            on_output("\nFile push complete - the image is on the device's storage. Nothing was installed or reloaded.\n")
+    return md5

@@ -39,7 +39,13 @@ from app.services.device_types import DeviceTypeSpec, build_catalog, parse_comma
 from app.services.dns_check import CONCURRENCY as DNS_CHECK_CHUNK_SIZE
 from app.services.dns_check import SWEEP_CONCURRENCY as DNS_SWEEP_CHUNK_SIZE
 from app.services.dns_check import run_dns_checks
-from app.services.firmware_push import push_file, render_push_commands, transfer_port
+from app.services.firmware_push import (
+    direct_push_filename,
+    push_file,
+    push_file_direct,
+    render_push_commands,
+    transfer_port,
+)
 from app.services.job_reaper import reap_stale_jobs as _reap_stale_jobs
 from app.services.licensing import get_licence_sync
 from app.services import alerting, ping_monitor
@@ -457,9 +463,12 @@ def firmware_push_device_task(
     server_host: str,
     otp: str | None = None,
     remaining: list[dict] | None = None,
+    destination_by_device_type: dict[str, str] | None = None,
 ) -> None:
     """Pushes the job's firmware image file onto one device's storage - a
     copy only, never an install or reload (see services/firmware_push.py).
+    Pull protocols use commands_by_device_type + server_host; SCP_PUSH uses
+    destination_by_device_type instead.
 
     Runs strictly one device at a time - unlike collect_device_task's
     authentication-overlap pipeline, there's no upside here to overlapping
@@ -475,7 +484,11 @@ def firmware_push_device_task(
         next_item, *rest = remaining
         firmware_push_device_task.apply_async(
             args=[next_item["item_id"], commands_by_device_type, protocol, server_host],
-            kwargs={"otp": next_item["otp"], "remaining": rest},
+            kwargs={
+                "otp": next_item["otp"],
+                "remaining": rest,
+                "destination_by_device_type": destination_by_device_type,
+            },
         )
 
     db = SyncSessionLocal()
@@ -491,7 +504,9 @@ def firmware_push_device_task(
             return
 
         try:
-            _push_to_one_device(db, item, commands_by_device_type, protocol, server_host, otp)
+            _push_to_one_device(
+                db, item, commands_by_device_type, protocol, server_host, otp, destination_by_device_type or {}
+            )
         except Exception as exc:  # noqa: BLE001
             # Same reasoning as collect_device_task's own catch-all: without
             # this, an unexpected error here would silently stop the rest
@@ -577,6 +592,7 @@ def _push_to_one_device(
     protocol: str,
     server_host: str,
     otp: str | None,
+    destination_by_device_type: dict[str, str] | None = None,
 ) -> None:
     item.status = JobStatus.AUTHENTICATING
     item.started_at = datetime.now(timezone.utc)
@@ -590,6 +606,11 @@ def _push_to_one_device(
         item.error_message = "Device has no credential assigned"
         item.finished_at = datetime.now(timezone.utc)
         db.commit()
+        return
+
+    transfer_protocol = TransferProtocol(protocol)
+    if transfer_protocol == TransferProtocol.SCP_PUSH:
+        _direct_push_to_one_device(db, item, device, credential, otp, (destination_by_device_type or {}))
         return
 
     raw_commands = commands_by_device_type.get(device.device_type)
@@ -609,7 +630,6 @@ def _push_to_one_device(
         db.commit()
         return
 
-    transfer_protocol = TransferProtocol(protocol)
     try:
         commands = render_push_commands(
             raw_commands,
@@ -1242,3 +1262,63 @@ def run_ping_monitors() -> dict:
         except Exception:  # noqa: BLE001
             log.exception("Ping monitor cycle for org %s crashed; will retry next interval", org_id)
     return {"orgs": ran}
+
+
+def _direct_push_to_one_device(db, item: FirmwareUpgradeJobItem, device: Device, credential: Credential, otp, destinations) -> None:
+    """SCP_PUSH counterpart to the pull path in _push_to_one_device: no
+    transfer server - this process SCPs the image onto the device."""
+
+    def _fail(message: str) -> None:
+        item.status = JobStatus.FAILED
+        item.error_message = message
+        item.finished_at = datetime.now(timezone.utc)
+        db.commit()
+
+    destination = destinations.get(device.device_type)
+    if not destination:
+        _fail(f"No destination filesystem for device type '{device.device_type}'")
+        return
+    job = db.get(FirmwareUpgradeJob, item.job_id)
+    image = job.firmware_image if job else None
+    if image is None:
+        _fail("Firmware image no longer exists")
+        return
+    image_path = Path(settings.firmware_storage_dir) / str(job.org_id) / image.stored_filename
+
+    on_authenticated = _make_firmware_authenticated_callback(db, item)
+    on_output = _make_firmware_output_callback(db, item)
+    should_cancel = _make_firmware_should_cancel(db, item.job_id)
+    filename = direct_push_filename(image.original_filename)
+    try:
+        spec = _resolve_spec(device)
+        log.info("SCP-pushing %s to %s (%s) %s", filename, device.name, device.host, destination)
+        push_file_direct(
+            host=device.host,
+            port=device.port,
+            device_type=device.device_type,
+            username=credential.username,
+            password=decrypt_secret(credential.encrypted_password),
+            secret=decrypt_secret(credential.encrypted_enable_secret) if credential.encrypted_enable_secret else None,
+            auth_timeout=credential.auth_timeout_seconds,
+            local_path=image_path,
+            filename=filename,
+            destination=destination,
+            mfa_mode=credential.mfa_mode.value,
+            otp=otp or _generated_passcode(credential),
+            otp_delimiter=credential.otp_delimiter,
+            on_authenticated=on_authenticated,
+            on_output=on_output,
+            should_cancel=should_cancel,
+            spec=spec,
+        )
+        item.status = JobStatus.COMPLETED
+        log.info("SCP-pushed %s to %s (%s)", filename, device.name, device.host)
+    except CollectionCancelled:
+        item.status = JobStatus.CANCELLED
+    except CollectionError as exc:
+        item.status = JobStatus.FAILED
+        item.error_message = str(exc)
+        log.warning("SCP push to %s (%s) FAILED: %s", device.name, device.host, exc)
+        on_output(f"\nERROR: {exc}\n")
+    item.finished_at = datetime.now(timezone.utc)
+    db.commit()

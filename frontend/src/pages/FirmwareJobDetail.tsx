@@ -6,6 +6,7 @@ import { firmwareApi } from "../api/resources";
 import type { FirmwareJobDetail as FirmwareJobDetailType } from "../api/types";
 import { JobStatusSummary } from "../components/JobStatusSummary";
 import { LiveConsole } from "../components/LiveConsole";
+import { protocolLabel } from "../utils/protocolLabel";
 import { StatusBadge } from "../components/StatusBadge";
 
 const ACTIVE_STATUSES = new Set(["pending", "running"]);
@@ -113,7 +114,7 @@ export function FirmwareJobDetail() {
         </div>
       </div>
       <p className="page-subtitle">
-        Protocol: {job.protocol.toUpperCase()} · Started {new Date(job.created_at).toLocaleString()}
+        Protocol: {protocolLabel(job.protocol)} · Started {new Date(job.created_at).toLocaleString()}
         {job.finished_at && ` · Finished ${new Date(job.finished_at).toLocaleString()}`}
         {" · "}File copy only - nothing is installed or reloaded.
       </p>

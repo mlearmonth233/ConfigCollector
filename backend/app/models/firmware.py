@@ -10,9 +10,21 @@ from app.models.job import JobStatus
 
 
 class TransferProtocol(str, enum.Enum):
+    # The device pulls the image from a transfer server this app runs.
     TFTP = "tftp"
     FTP = "ftp"
     SCP = "scp"
+    # The reverse: this app SCPs the image *onto* the device over the same
+    # SSH session it logged in with - no transfer server, no inbound
+    # connection to this machine. Needs the device's own SCP server on
+    # ("ip scp server enable" / "feature scp-server"). See
+    # services/firmware_push.py's push_file_direct.
+    SCP_PUSH = "scp_push"
+
+
+# Protocols where the device pulls from a server on this machine (so a job
+# needs a server_host interface picked, and a copy command template).
+PULL_PROTOCOLS = frozenset({TransferProtocol.TFTP, TransferProtocol.FTP, TransferProtocol.SCP})
 
 
 class FirmwareImage(Base_):

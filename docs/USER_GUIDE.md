@@ -698,26 +698,45 @@ stored on the Packrat server's disk, not in the database.
 
 ### Push to devices
 
-Press **Push to devices** on an image and:
+Press **Push to devices** on an image and tick the target devices. They
+are handled strictly one at a time. Then choose how the file gets there.
 
-1. Tick the target devices. They are handled strictly one at a time.
-2. Choose the **transfer protocol**: TFTP, FTP or SCP. Packrat runs its own
-   temporary file server for the duration of each device's copy, serving
-   only that one file. TFTP and FTP use their standard ports (69 and 21),
-   which on most systems require the backend to run elevated; SCP uses
+**SCP to device** (the default, Cisco IOS, IOS-XE incl. 9800, and NX-OS).
+Packrat writes the image straight onto the device over SCP, on the SSH
+session it already logged in with, so there is no file server on your
+machine and nothing for a firewall to block inbound. For each device it:
+
+1. checks the destination has room (and stops with a clear error if not);
+2. skips the copy if an identical file (same MD5) is already there;
+3. copies the file, showing progress every 10%;
+4. runs `verify /md5` (`show file ... md5sum` on NX-OS) and compares it
+   with the local file - a mismatch fails the device.
+
+The destination defaults to `flash:` (IOS), `bootflash:` (IOS-XE, NX-OS)
+and can be changed per device type. The device needs its SCP server on -
+`ip scp server enable` on IOS/IOS-XE, `feature scp-server` on NX-OS - and
+the login must be privilege 15. If a device won't allow a second channel
+on the session, Packrat opens a separate SSH connection for the copy (with
+push MFA you approve a second prompt; passcode MFA can't do this, so use a
+"device pulls" protocol for those).
+
+**Device pulls** (SCP, FTP or TFTP). The device copies the image from a
+temporary file server Packrat runs for that one copy:
+
+1. Choose the **protocol**. TFTP and FTP use their standard ports (69 and
+   21), which on most systems require the backend to run elevated; SCP uses
    port 2222 by default and does not.
-3. Choose the **network interface**: which of the Packrat machine's IP
+2. Choose the **network interface**: which of the Packrat machine's IP
    addresses the devices should connect back to. On a laptop with VPN and
    Wi-Fi this matters; pick the one the devices can reach.
-4. Review the **copy command per device type**. Cisco IOS, NX-OS and 9800
+3. Review the **copy command per device type**. Cisco IOS, NX-OS and 9800
    are prefilled (`copy {url} flash:`, `copy {url} bootflash: vrf
    management`, `copy {url} bootflash:`). Other types have no safe default
    and need a command from you. `{url}` becomes the complete URL for the
    chosen protocol; `{host}`, `{port}`, `{protocol}` and `{filename}` are
    also available.
-5. **Push file**.
 
-During the copy Packrat answers the device's interactive prompts:
+During a pull Packrat answers the device's interactive prompts:
 destination filename and overwrite are accepted, SSH host-key and yes/no
 prompts get "yes", and Cisco's "Erase flash: before copying?" is always
 answered **no**. The full dialogue streams into the device's console on
@@ -727,6 +746,27 @@ space) fails that device with the line as its error.
 For NX-OS the default assumes management traffic uses the `management`
 VRF. If your Nexus reaches Packrat in-band, remove `vrf management` from
 the command in the dialog.
+
+### SCP server
+
+For copying by hand at a device's CLI - a device that isn't in Packrat, a
+console session, or an upgrade you want to drive step by step - start the
+**SCP server** on the Firmware page:
+
+1. Tick the images to serve, pick the **interface**, the **port** and how
+   long it should **run for** (30 minutes to 8 hours).
+2. **Start SCP server**. Packrat shows the username (`packrat`), a new
+   random password, and a ready-made command per image, e.g.
+   `copy scp://packrat@10.1.1.5/C9800-80-universalk9_wlc.17.15.04d.SPA.bin bootflash:`.
+3. Run it on the device and enter the password when asked. On NX-OS add
+   `vrf management`. Check the copy with `verify /md5`.
+
+The server is read-only (nothing can be uploaded, changed or deleted),
+bound only to the interface you picked, and stops itself when the time
+runs out, when you press **Stop server**, or when Packrat closes. The
+**Activity** list shows connections, rejected logins and downloads. Port
+22 keeps the device command simplest; if another SSH server is using it,
+or Packrat isn't running as administrator, use 2222.
 
 ---
 
@@ -1082,6 +1122,10 @@ running, or the change happened before the baseline was recorded.
 The scheduler ("beat") process is not running. On Windows it is the
 `run-beat.ps1` window; with Docker Compose it is the `beat` service.
 
+**Firmware push (SCP to device): "SCP transfer to the device failed"**
+The device's SCP server is off or the login isn't privilege 15. Configure
+`ip scp server enable` (IOS/IOS-XE) or `feature scp-server` (NX-OS).
+
 **Firmware push: "Timed out waiting for the copy to finish"**
 The device could not reach Packrat's file server. Check the network
 interface you picked, that the port is not blocked, and for TFTP/FTP that
@@ -1116,8 +1160,11 @@ timezone marker.
 - Transcripts and snapshots may contain sensitive configuration (SNMP
   strings, hashed passwords). Treat the Packrat database and downloads
   accordingly; set a retention period if policy requires it.
-- The firmware file server is bound to one interface, serves one file,
-  accepts any login, and is torn down when the copy finishes. Do not point
-  it at an interface facing an untrusted network.
+- The firmware file server used by "device pulls" jobs is bound to one
+  interface, serves one file read-only, accepts any login, and is torn
+  down when the copy finishes. The standing SCP server is also read-only
+  and interface-bound, but requires a per-start random password and stops
+  at its time limit. Do not point either at an interface facing an
+  untrusted network.
 - Every API call is scoped to the caller's organization. Set a strong
   `JWT_SECRET_KEY` before exposing the API beyond localhost.
